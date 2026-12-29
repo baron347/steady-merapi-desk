@@ -101,6 +101,19 @@ def place_order(state: dict, symbol: str, side: str, qty: float, limit_price: fl
     return resp
 
 
+def place_sell_chunked(state: dict, symbol: str, qty: float, limit_price: float, equity: float) -> None:
+    """Sell at most qty, in chunks under the 25%-of-equity order size cap."""
+    max_notional = 0.24 * equity
+    remaining = qty
+    while remaining > 0.01:
+        chunk = min(remaining, max_notional / max(limit_price, 0.001))
+        chunk = round(chunk, 2)
+        if chunk <= 0:
+            break
+        place_order(state, symbol, "sell", chunk, limit_price)
+        remaining = round(remaining - chunk, 2)
+
+
 def fetch_books(tokens: list[str]) -> dict:
     """One GET /book per token (the batch POST /books endpoint times out)."""
     from concurrent.futures import ThreadPoolExecutor
@@ -150,14 +163,29 @@ def tick(state: dict, basket: list[dict]) -> None:
     by_symbol = {b["symbol"]: b for b in basket}
     now = datetime.now(timezone.utc)
 
+    open_orders_all = curl_json(f"{BASE}/v1/orders?limit=200", auth=True).get("items", [])
+    open_sell_qty: dict[str, float] = {}
+    for o in open_orders_all:
+        if o.get("side") == "sell" and o.get("status") in ("accepted", "open", "partially_filled"):
+            unfilled = float(o.get("qty") or 0) - float(o.get("filled_qty") or 0)
+            if unfilled > 0:
+                open_sell_qty[o["symbol"]] = open_sell_qty.get(o["symbol"], 0.0) + unfilled
+
     def flatten(reason: str) -> None:
         for symbol, p in held.items():
             b = by_symbol.get(symbol)
             book = books.get(b["token"]) if b else None
             bid = book["bid"][0] if book and book["bid"] else 0.01
-            qty = abs(float(p["qty"]))
+            qty = float(p["qty"])
+            if qty <= 0:
+                log(f"FLATTEN-SKIP-SHORT {reason} {symbol} qty={qty}")
+                continue
+            qty = qty - open_sell_qty.get(symbol, 0.0)
+            if qty <= 0.01:
+                log(f"FLATTEN-SKIP-OPEN-SELL {reason} {symbol}")
+                continue
             log(f"FLATTEN {reason} {symbol} qty={qty} bid={bid}")
-            place_order(state, symbol, "sell", qty, max(0.001, round(bid, 3)))
+            place_sell_chunked(state, symbol, qty, max(0.001, round(bid, 3)), equity)
             state["entries"].pop(symbol, None)
         save_state(state)
 
@@ -226,9 +254,16 @@ def tick(state: dict, basket: list[dict]) -> None:
         elif near_expiry and bid < 0.97:
             reason = "near-expiry"
         if reason:
-            qty = abs(float(p["qty"]))
+            qty = float(p["qty"])
+            if qty <= 0:
+                log(f"EXIT-SKIP-SHORT {reason} {symbol} qty={qty} bid={bid}")
+                continue
+            qty = qty - open_sell_qty.get(symbol, 0.0)
+            if qty <= 0.01:
+                log(f"EXIT-SKIP-OPEN-SELL {reason} {symbol} bid={bid}")
+                continue
             log(f"EXIT {reason} {symbol} qty={qty} bid={bid} entry={entry}")
-            place_order(state, symbol, "sell", qty, round(bid, 3))
+            place_sell_chunked(state, symbol, qty, round(bid, 3), equity)
             state["entries"].pop(symbol, None)
             held.pop(symbol)
             gross -= qty * bid
